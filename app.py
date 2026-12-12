@@ -3,103 +3,132 @@ from flask import Flask, render_template, request, jsonify
 import os
 import uuid
 import subprocess
+import logging
+import wave
 import cv2
 import speech_recognition as sr
-import librosa
 
 app = Flask(__name__, template_folder="templates")
 
-# Allow large video uploads
 app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
 
 UPLOAD_FOLDER = "uploads"
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-# Extract audio from video
+
+def run_ffmpeg(command, step):
+    logger.info("Starting FFmpeg: %s", step)
+
+    try:
+        result = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=120
+        )
+
+        if result.returncode != 0:
+            logger.error(
+                "FFmpeg failed at %s: %s",
+                step,
+                result.stderr[-3000:]
+            )
+            raise RuntimeError(f"FFmpeg failed during {step}")
+
+        logger.info("FFmpeg completed: %s", step)
+
+    except subprocess.TimeoutExpired:
+        logger.error("FFmpeg timeout: %s", step)
+        raise RuntimeError(f"FFmpeg timed out during {step}")
+
+
 def extract_audio(video_path, audio_path):
-    result = subprocess.run(
+    run_ffmpeg(
         [
             "ffmpeg", "-y", "-i", video_path,
-            "-vn",
-            "-acodec", "pcm_s16le",
-            "-ar", "16000",
-            "-ac", "1",
-            audio_path
+            "-vn", "-acodec", "pcm_s16le",
+            "-ar", "16000", "-ac", "1", audio_path
         ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL
+        "audio extraction"
     )
 
-    if result.returncode != 0:
-        raise RuntimeError("Audio extraction failed")
+    if not os.path.exists(audio_path) or os.path.getsize(audio_path) == 0:
+        raise RuntimeError("Audio file was not created")
 
 
-# Analyze video for eye contact and posture
 def process_video(video_path):
+    logger.info("Starting video analysis")
 
     face = cv2.CascadeClassifier(
-        cv2.data.haarcascades +
-        "haarcascade_frontalface_default.xml"
+        cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
     )
-
     eye = cv2.CascadeClassifier(
-        cv2.data.haarcascades +
-        "haarcascade_eye.xml"
+        cv2.data.haarcascades + "haarcascade_eye.xml"
+    )
+    upper = cv2.CascadeClassifier(
+        cv2.data.haarcascades + "haarcascade_upperbody.xml"
     )
 
-    upper = cv2.CascadeClassifier(
-        cv2.data.haarcascades +
-        "haarcascade_upperbody.xml"
-    )
+    if face.empty() or eye.empty() or upper.empty():
+        raise RuntimeError("OpenCV cascade files could not be loaded")
 
     cap = cv2.VideoCapture(video_path)
+
+    if not cap.isOpened():
+        raise RuntimeError("Unable to open converted video")
 
     eye_t = 0
     post_t = 0
     frames = 0
+    frame_number = 0
 
-    while True:
+    try:
+        while True:
+            ret, frame = cap.read()
 
-        ret, frame = cap.read()
+            if not ret:
+                break
 
-        if not ret:
-            break
+            frame_number += 1
 
-        gray = cv2.cvtColor(
-            frame,
-            cv2.COLOR_BGR2GRAY
-        )
+            if frame_number % 5 != 0:
+                continue
 
-        faces = face.detectMultiScale(
-            gray, 1.3, 5
-        )
+            height, width = frame.shape[:2]
 
-        eyes = eye.detectMultiScale(gray)
+            if width > 640:
+                new_height = int(height * 640 / width)
+                frame = cv2.resize(frame, (640, new_height))
 
-        uppers = upper.detectMultiScale(gray)
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-        if len(eyes) >= 2:
-            eye_t += 1
+            faces = face.detectMultiScale(gray, 1.3, 5)
+            eyes = eye.detectMultiScale(gray)
+            uppers = upper.detectMultiScale(gray)
 
-        if len(faces) > 0 and len(uppers) > 0:
-            post_t += 1
+            if len(eyes) >= 2:
+                eye_t += 1
 
-        frames += 1
+            if len(faces) > 0 and len(uppers) > 0:
+                post_t += 1
 
-    cap.release()
+            frames += 1
 
-    eye_score = (
-        eye_t / frames
-    ) * 100 if frames else 0
+    finally:
+        cap.release()
 
-    posture_score = (
-        post_t / frames
-    ) * 100 if frames else 0
+    if frames == 0:
+        raise RuntimeError("No video frames could be processed")
 
-    visual = (
-        eye_score + posture_score
-    ) / 2
+    eye_score = (eye_t / frames) * 100
+    posture_score = (post_t / frames) * 100
+    visual = (eye_score + posture_score) / 2
+
+    logger.info("Video analysis completed")
 
     return (
         round(eye_score, 2),
@@ -108,193 +137,134 @@ def process_video(video_path):
     )
 
 
-# Analyze speech from audio
 def process_audio(audio_path):
-
-    r = sr.Recognizer()
+    logger.info("Starting audio analysis")
 
     try:
-
-        with sr.AudioFile(audio_path) as src:
-            audio = r.record(src)
-
-        text = r.recognize_google(audio)
-
-        duration = librosa.get_duration(
-            path=audio_path
-        )
+        with wave.open(audio_path, "rb") as audio_file:
+            duration = audio_file.getnframes() / audio_file.getframerate()
 
         if duration <= 0:
             return 0
 
-        wpm = (
-            len(text.split()) / duration
-        ) * 60
+        recognizer = sr.Recognizer()
+        recognizer.operation_timeout = 15
 
-        return round(
-            min(wpm / 150, 1) * 100,
-            2
-        )
+        with sr.AudioFile(audio_path) as source:
+            audio = recognizer.record(source)
 
-    except Exception as e:
+        text = recognizer.recognize_google(audio)
 
-        print("Speech analysis error:", e)
+        words = len(text.split())
+        wpm = words / duration * 60
+        score = min(wpm / 150, 1) * 100
 
+        logger.info("Audio analysis completed")
+        return round(score, 2)
+
+    except Exception as error:
+        logger.warning("Audio analysis failed: %s", str(error))
         return 0
 
 
-# Home page
 @app.route("/")
 def index():
-
     return render_template("video.html")
 
 
-# Results page
 @app.route("/result")
 def result():
-
     return render_template("results.html")
 
 
-# Upload and analyze video
 @app.route("/upload", methods=["POST"])
 def upload():
-
-    if "file" not in request.files:
-
-        return jsonify(
-            success=False,
-            error="File not received"
-        ), 400
-
-    file = request.files["file"]
-
-    if not file.filename:
-
-        return jsonify(
-            success=False,
-            error="No video selected"
-        ), 400
-
-    uid = str(uuid.uuid4())
-
-    raw = os.path.join(
-        UPLOAD_FOLDER,
-        f"{uid}.webm"
-    )
-
-    mp4 = os.path.join(
-        UPLOAD_FOLDER,
-        f"{uid}.mp4"
-    )
-
-    wav = os.path.join(
-        UPLOAD_FOLDER,
-        f"{uid}.wav"
-    )
+    raw = None
+    mp4 = None
+    wav = None
 
     try:
+        logger.info("UPLOAD REQUEST RECEIVED")
 
-        # Save uploaded video
+        if "file" not in request.files:
+            return jsonify(success=False, error="File not received"), 400
+
+        file = request.files["file"]
+
+        if not file or not file.filename:
+            return jsonify(success=False, error="Please select a video"), 400
+
+        uid = str(uuid.uuid4())
+
+        raw = os.path.join(UPLOAD_FOLDER, uid + ".webm")
+        mp4 = os.path.join(UPLOAD_FOLDER, uid + ".mp4")
+        wav = os.path.join(UPLOAD_FOLDER, uid + ".wav")
+
+        logger.info("Saving uploaded video")
         file.save(raw)
 
-        # Convert WebM to MP4
-        conversion = subprocess.run(
-            [
-                "ffmpeg", "-y",
-                "-i", raw,
-                mp4
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
+        if not os.path.exists(raw) or os.path.getsize(raw) == 0:
+            raise RuntimeError("Uploaded file is empty")
+
+        logger.info("Uploaded file size: %s bytes", os.path.getsize(raw))
+
+        run_ffmpeg(
+            ["ffmpeg", "-y", "-i", raw, mp4],
+            "video conversion"
         )
 
-        if conversion.returncode != 0:
-            raise RuntimeError("Video conversion failed")
+        if not os.path.exists(mp4) or os.path.getsize(mp4) == 0:
+            raise RuntimeError("Video conversion did not create an MP4")
 
-        # Extract audio
         extract_audio(mp4, wav)
 
-        # Analyze video
         eye, posture, visual = process_video(mp4)
-
-        # Analyze speech
         speech = process_audio(wav)
 
-        # Calculate final score
-        final = round(
-            (visual + speech) / 2,
-            2
-        )
+        final = round((visual + speech) / 2, 2)
 
-        result_data = {
-
-            "eye_score": eye,
-
-            "posture_score": posture,
-
-            "visual_score": visual,
-
-            "speech_score": speech,
-
-            "final_score": final,
-
-            "feedback": {
-
-                "eye": (
-                    "Good eye contact"
-                    if eye >= 50
-                    else "Improve eye contact"
-                ),
-
-                "posture": (
-                    "Good posture"
-                    if posture >= 50
-                    else "Sit straight"
-                ),
-
-                "speech": (
-                    "Confident speech"
-                    if speech >= 50
-                    else "Speak clearly"
-                )
-            }
-        }
+        logger.info("All video analysis completed successfully")
 
         return jsonify(
             success=True,
-            result=result_data
+            result={
+                "eye_score": eye,
+                "posture_score": posture,
+                "visual_score": visual,
+                "speech_score": speech,
+                "final_score": final,
+                "feedback": {
+                    "eye": "Good eye contact" if eye >= 50 else "Improve eye contact",
+                    "posture": "Good posture" if posture >= 50 else "Sit straight",
+                    "speech": "Confident speech" if speech >= 50 else "Speak clearly"
+                }
+            }
         )
 
-    except Exception as e:
-
-        print("Video processing error:", e)
+    except Exception as error:
+        logger.exception("VIDEO UPLOAD / PROCESSING FAILED")
 
         return jsonify(
             success=False,
-            error="Video processing failed. Please try again."
+            error=str(error)
         ), 500
 
     finally:
-
-        # Clean up temporary files
         for path in [raw, mp4, wav]:
-
-            if os.path.exists(path):
-
+            if path and os.path.exists(path):
                 try:
                     os.remove(path)
-
                 except OSError:
-                    pass
+                    logger.warning("Could not delete temporary file: %s", path)
 
 
-# Application entry point
+@app.errorhandler(413)
+def file_too_large(error):
+    return jsonify(
+        success=False,
+        error="Video is too large. Maximum allowed size is 500 MB."
+    ), 413
+
+
 if __name__ == "__main__":
-
-    app.run(
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", 5001)),
-        debug=False
-    )
+    app.run(debug=True, port=5001)
